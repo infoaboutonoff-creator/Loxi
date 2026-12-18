@@ -1,0 +1,673 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/myapplock
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/xml
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MyAppLock"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.myapplock"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.myapplock"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("androidx.activity:activity-ktx:1.8.2")
+              implementation("androidx.biometric:biometric:1.1.0")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".LockActivity"
+                      android:exported="false"
+                      android:launchMode="singleTask"
+                      android:excludeFromRecents="true"
+                      android:taskAffinity="" />
+
+                  <receiver
+                      android:name=".AdminReceiver"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_DEVICE_ADMIN">
+                      <meta-data
+                          android:name="android.app.device_admin"
+                          android:resource="@xml/device_admin" />
+                      <intent-filter>
+                          <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                      </intent-filter>
+                  </receiver>
+
+                  <service
+                      android:name=".AppLockService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">My App Lock</string>
+              <string name="service_desc">Locked apps khulne par lock screen dikhane ke liye.</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:notificationTimeout="100"
+              android:canRetrieveWindowContent="false"
+              android:description="@string/service_desc" />
+          EOF
+
+          cat > app/src/main/res/xml/device_admin.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-policies />
+          </device-admin>
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/Store.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.content.Context
+          import java.security.MessageDigest
+          import java.util.UUID
+
+          object Store {
+              @Volatile var unlocked: String? = null
+
+              private fun sp(c: Context) = c.getSharedPreferences("lock", Context.MODE_PRIVATE)
+
+              private fun hash(c: Context, s: String): String {
+                  var salt = sp(c).getString("salt", null)
+                  if (salt == null) {
+                      salt = UUID.randomUUID().toString()
+                      sp(c).edit().putString("salt", salt).apply()
+                  }
+                  return MessageDigest.getInstance("SHA-256")
+                      .digest((salt + s).toByteArray())
+                      .joinToString("") { "%02x".format(it) }
+              }
+
+              fun lockedApps(c: Context): Set<String> =
+                  sp(c).getStringSet("apps", emptySet())!!.toSet()
+
+              fun isLocked(c: Context, pkg: String): Boolean = pkg in lockedApps(c)
+
+              fun setLocked(c: Context, pkg: String, on: Boolean) {
+                  val s = lockedApps(c).toMutableSet()
+                  if (on) s.add(pkg) else s.remove(pkg)
+                  sp(c).edit().putStringSet("apps", s).apply()
+              }
+
+              fun hasPin(c: Context): Boolean = sp(c).contains("pin")
+              fun setPin(c: Context, pin: String) { sp(c).edit().putString("pin", hash(c, pin)).apply() }
+              fun checkPin(c: Context, pin: String): Boolean = sp(c).getString("pin", null) == hash(c, pin)
+
+              fun hasPattern(c: Context): Boolean = sp(c).contains("pattern")
+              fun setPattern(c: Context, p: String) { sp(c).edit().putString("pattern", hash(c, p)).apply() }
+              fun checkPattern(c: Context, p: String): Boolean = sp(c).getString("pattern", null) == hash(c, p)
+
+              fun biometric(c: Context): Boolean = sp(c).getBoolean("bio", false)
+              fun setBiometric(c: Context, on: Boolean) { sp(c).edit().putBoolean("bio", on).apply() }
+
+              fun protect(c: Context): Boolean = sp(c).getBoolean("protect", false)
+              fun setProtect(c: Context, on: Boolean) { sp(c).edit().putBoolean("protect", on).apply() }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/AdminReceiver.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.app.admin.DeviceAdminReceiver
+
+          class AdminReceiver : DeviceAdminReceiver()
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/AppLockService.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.view.accessibility.AccessibilityEvent
+
+          class AppLockService : AccessibilityService() {
+              private var lastPkg = ""
+
+              private val protectedPkgs = setOf(
+                  "com.android.settings",
+                  "com.google.android.packageinstaller",
+                  "com.android.packageinstaller"
+              )
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  val e = event ?: return
+                  if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = e.packageName?.toString() ?: return
+
+                  if (pkg == packageName || pkg.startsWith("com.android.systemui")) return
+                  if (pkg.contains("inputmethod") || pkg.contains("keyboard")) return
+                  if (pkg == lastPkg) return
+                  lastPkg = pkg
+
+                  if (pkg != Store.unlocked) {
+                      Store.unlocked = null
+                      val mustLock = Store.isLocked(this, pkg) ||
+                          (Store.protect(this) && pkg in protectedPkgs)
+                      if (mustLock) {
+                          val i = Intent(this, LockActivity::class.java)
+                          i.putExtra("pkg", pkg)
+                          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                          startActivity(i)
+                      }
+                  }
+              }
+
+              override fun onInterrupt() {}
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/PatternView.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.PointF
+          import android.view.MotionEvent
+          import android.view.View
+          import android.widget.Toast
+
+          class PatternView(c: Context, private val onDone: (String) -> Unit) : View(c) {
+              private val blue = Color.parseColor("#2196F3")
+              private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.GRAY }
+              private val hit = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = blue }
+              private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = blue
+                  strokeWidth = 12f
+                  style = Paint.Style.STROKE
+              }
+              private val sel = mutableListOf<Int>()
+              private var active = false
+              private var tx = 0f
+              private var ty = 0f
+
+              private fun center(i: Int): PointF {
+                  val cell = width / 3f
+                  return PointF((i % 3 + 0.5f) * cell, (i / 3 + 0.5f) * cell)
+              }
+
+              override fun onMeasure(w: Int, h: Int) {
+                  var s = MeasureSpec.getSize(w)
+                  if (s == 0) s = 800
+                  s = minOf(s, 900)
+                  setMeasuredDimension(s, s)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  for (k in 1 until sel.size) {
+                      val a = center(sel[k - 1])
+                      val b = center(sel[k])
+                      canvas.drawLine(a.x, a.y, b.x, b.y, line)
+                  }
+                  if (active && sel.isNotEmpty()) {
+                      val a = center(sel.last())
+                      canvas.drawLine(a.x, a.y, tx, ty, line)
+                  }
+                  for (i in 0..8) {
+                      val p = center(i)
+                      val on = i in sel
+                      canvas.drawCircle(p.x, p.y, if (on) 26f else 16f, if (on) hit else dot)
+                  }
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  tx = e.x
+                  ty = e.y
+                  when (e.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          parent?.requestDisallowInterceptTouchEvent(true)
+                          sel.clear()
+                          active = true
+                          hitTest()
+                      }
+                      MotionEvent.ACTION_MOVE -> hitTest()
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          active = false
+                          if (sel.size >= 4) {
+                              onDone(sel.joinToString(""))
+                          } else if (sel.isNotEmpty()) {
+                              Toast.makeText(context, "Kam se kam 4 dots", Toast.LENGTH_SHORT).show()
+                          }
+                          sel.clear()
+                      }
+                  }
+                  invalidate()
+                  return true
+              }
+
+              private fun hitTest() {
+                  val r = width / 8f
+                  for (i in 0..8) {
+                      if (i in sel) continue
+                      val p = center(i)
+                      if (Math.hypot((p.x - tx).toDouble(), (p.y - ty).toDouble()) < r) sel.add(i)
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/LockActivity.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.addCallback
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.biometric.BiometricManager
+          import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
+          import androidx.biometric.BiometricPrompt
+          import androidx.core.content.ContextCompat
+
+          class LockActivity : AppCompatActivity() {
+              private var pkg = ""
+              private lateinit var box: FrameLayout
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  pkg = intent.getStringExtra("pkg") ?: ""
+
+                  onBackPressedDispatcher.addCallback(this) { goHome() }
+
+                  val names = ArrayList<String>()
+                  val actions = ArrayList<() -> Unit>()
+                  if (Store.biometric(this)) { names.add("Face/Finger"); actions.add { showBio() } }
+                  if (Store.hasPin(this)) { names.add("PIN"); actions.add { showPin() } }
+                  if (Store.hasPattern(this)) { names.add("Pattern"); actions.add { showPattern() } }
+                  if (names.isEmpty()) {
+                      unlock()
+                      return
+                  }
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.gravity = Gravity.CENTER
+                  root.setPadding(48, 48, 48, 48)
+
+                  val title = TextView(this)
+                  title.text = "App locked"
+                  title.textSize = 24f
+                  title.gravity = Gravity.CENTER
+                  root.addView(title)
+
+                  box = FrameLayout(this)
+                  box.setPadding(0, 48, 0, 48)
+                  root.addView(box, LinearLayout.LayoutParams(-1, -2))
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.gravity = Gravity.CENTER
+                  for (idx in names.indices) {
+                      val b = Button(this)
+                      b.text = names[idx]
+                      b.setOnClickListener { actions[idx]() }
+                      row.addView(b)
+                  }
+                  root.addView(row)
+                  setContentView(root)
+
+                  actions[0]()
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  pkg = intent.getStringExtra("pkg") ?: pkg
+              }
+
+              private fun showBio() {
+                  box.removeAllViews()
+                  val ok = BiometricManager.from(this).canAuthenticate(BIOMETRIC_WEAK)
+                  if (ok != BiometricManager.BIOMETRIC_SUCCESS) {
+                      Toast.makeText(this, "Phone me face/fingerprint enroll nahi hai", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val info = BiometricPrompt.PromptInfo.Builder()
+                      .setTitle("Unlock karo")
+                      .setNegativeButtonText("Cancel")
+                      .setAllowedAuthenticators(BIOMETRIC_WEAK)
+                      .build()
+                  val prompt = BiometricPrompt(
+                      this,
+                      ContextCompat.getMainExecutor(this),
+                      object : BiometricPrompt.AuthenticationCallback() {
+                          override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                              unlock()
+                          }
+                      }
+                  )
+                  prompt.authenticate(info)
+              }
+
+              private fun showPin() {
+                  box.removeAllViews()
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  val et = EditText(this)
+                  et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                  et.hint = "PIN daalo"
+                  et.gravity = Gravity.CENTER
+                  val go = Button(this)
+                  go.text = "Unlock"
+                  go.setOnClickListener {
+                      if (Store.checkPin(this, et.text.toString())) {
+                          unlock()
+                      } else {
+                          et.setText("")
+                          Toast.makeText(this, "Galat PIN", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  col.addView(et)
+                  col.addView(go)
+                  box.addView(col)
+              }
+
+              private fun showPattern() {
+                  box.removeAllViews()
+                  box.addView(PatternView(this) { code ->
+                      if (Store.checkPattern(this, code)) unlock()
+                      else Toast.makeText(this, "Galat pattern", Toast.LENGTH_SHORT).show()
+                  })
+              }
+
+              private fun unlock() {
+                  Store.unlocked = pkg
+                  finish()
+              }
+
+              private fun goHome() {
+                  val i = Intent(Intent.ACTION_MAIN)
+                  i.addCategory(Intent.CATEGORY_HOME)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  startActivity(i)
+                  finish()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/MainActivity.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.app.admin.DevicePolicyManager
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var status: TextView
+
+              private data class AppItem(val label: String, val pkg: String)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(32, 48, 32, 32)
+
+                  val title = TextView(this)
+                  title.text = "My App Lock"
+                  title.textSize = 24f
+                  root.addView(title)
+
+                  status = TextView(this)
+                  root.addView(status)
+
+                  val b1 = Button(this)
+                  b1.text = "1. Accessibility service ON karo"
+                  b1.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  root.addView(b1)
+
+                  val b2 = Button(this)
+                  b2.text = "2. PIN set karo"
+                  b2.setOnClickListener { setPin() }
+                  root.addView(b2)
+
+                  val b3 = Button(this)
+                  b3.text = "3. Pattern set karo"
+                  b3.setOnClickListener { setPattern() }
+                  root.addView(b3)
+
+                  val sw1 = Switch(this)
+                  sw1.text = "Face / Fingerprint lock"
+                  sw1.isChecked = Store.biometric(this)
+                  sw1.setOnCheckedChangeListener { _, on -> Store.setBiometric(this, on) }
+                  root.addView(sw1)
+
+                  val b4 = Button(this)
+                  b4.text = "4. Uninstall protection ON karo"
+                  b4.setOnClickListener {
+                      val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                      i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent())
+                      i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "Isse app seedha uninstall nahi hoga.")
+                      startActivity(i)
+                  }
+                  root.addView(b4)
+
+                  val sw2 = Switch(this)
+                  sw2.text = "Settings aur uninstaller ko bhi lock karo"
+                  sw2.isChecked = Store.protect(this)
+                  sw2.setOnCheckedChangeListener { _, on -> Store.setProtect(this, on) }
+                  root.addView(sw2)
+
+                  val hint = TextView(this)
+                  hint.text = "\nLock karne wale apps chuno:"
+                  root.addView(hint)
+
+                  val pm = packageManager
+                  val launcher = Intent(Intent.ACTION_MAIN)
+                  launcher.addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(launcher, 0)
+                      .map { AppItem(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
+                      .filter { it.pkg != packageName }
+                      .distinctBy { it.pkg }
+                      .sortedBy { it.label.lowercase() }
+
+                  val list = ListView(this)
+                  list.choiceMode = ListView.CHOICE_MODE_MULTIPLE
+                  list.adapter = ArrayAdapter(
+                      this,
+                      android.R.layout.simple_list_item_multiple_choice,
+                      apps.map { it.label }
+                  )
+                  val locked = Store.lockedApps(this)
+                  for (i in apps.indices) {
+                      list.setItemChecked(i, apps[i].pkg in locked)
+                  }
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      Store.setLocked(this, apps[pos].pkg, list.isItemChecked(pos))
+                  }
+                  root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val dpm = getSystemService(DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                  val svc = if (accessibilityOn()) "Service ON" else "Service OFF"
+                  val adm = if (dpm.isAdminActive(adminComponent())) "Uninstall protection ON" else "Uninstall protection OFF"
+                  status.text = svc + "\n" + adm
+              }
+
+              private fun adminComponent() = ComponentName(this, AdminReceiver::class.java)
+
+              private fun accessibilityOn(): Boolean {
+                  val s = Settings.Secure.getString(
+                      contentResolver,
+                      Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                  ) ?: return false
+                  return s.contains(packageName + "/")
+              }
+
+              private fun setPin() {
+                  val et = EditText(this)
+                  et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                  et.hint = "Kam se kam 4 digit"
+                  AlertDialog.Builder(this)
+                      .setTitle("PIN set karo")
+                      .setView(et)
+                      .setPositiveButton("Save") { _, _ ->
+                          val p = et.text.toString()
+                          if (p.length >= 4) {
+                              Store.setPin(this, p)
+                              Toast.makeText(this, "PIN save ho gaya", Toast.LENGTH_SHORT).show()
+                          } else {
+                              Toast.makeText(this, "Kam se kam 4 digit", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun setPattern() {
+                  val holder = arrayOfNulls<AlertDialog>(1)
+                  val pv = PatternView(this) { code ->
+                      Store.setPattern(this, code)
+                      Toast.makeText(this, "Pattern save ho gaya", Toast.LENGTH_SHORT).show()
+                      holder[0]?.dismiss()
+                  }
+                  holder[0] = AlertDialog.Builder(this)
+                      .setTitle("Pattern draw karo (min 4 dots)")
+                      .setView(pv)
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyAppLock-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
