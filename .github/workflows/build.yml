@@ -35,7 +35,7 @@ jobs:
           dependencyResolutionManagement {
               repositories { google(); mavenCentral() }
           }
-          rootProject.name = "Locxi"
+          rootProject.name = "Loxi"
           include(":app")
           EOF
 
@@ -65,8 +65,8 @@ jobs:
                   applicationId = "com.example.myapplock"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "3.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -88,6 +88,13 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
               <queries>
                   <intent>
@@ -120,6 +127,14 @@ jobs:
                       android:excludeFromRecents="true"
                       android:taskAffinity="" />
 
+                  <activity
+                      android:name=".BioHelperActivity"
+                      android:exported="false"
+                      android:theme="@style/Theme.Transparent"
+                      android:launchMode="singleTask"
+                      android:excludeFromRecents="true"
+                      android:taskAffinity="" />
+
                   <receiver
                       android:name=".AdminReceiver"
                       android:exported="true"
@@ -131,6 +146,21 @@ jobs:
                           <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
                       </intent-filter>
                   </receiver>
+
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+
+                  <service
+                      android:name=".WatchdogService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="accessibility-watchdog" />
+                  </service>
 
                   <service
                       android:name=".AppLockService"
@@ -149,8 +179,21 @@ jobs:
 
           cat > app/src/main/res/values/strings.xml <<'EOF'
           <resources>
-              <string name="app_name">Locxi</string>
-              <string name="service_desc">Locked apps khulne par lock screen dikhane ke liye.</string>
+              <string name="app_name">Loxi</string>
+              <string name="service_desc">Shows a lock screen when a locked app is opened.</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="Theme.Transparent" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:windowIsTranslucent">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:windowNoTitle">true</item>
+                  <item name="android:windowIsFloating">false</item>
+                  <item name="android:backgroundDimEnabled">false</item>
+                  <item name="android:windowAnimationStyle">@null</item>
+              </style>
           </resources>
           EOF
 
@@ -159,7 +202,7 @@ jobs:
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:notificationTimeout="100"
+              android:notificationTimeout="0"
               android:canRetrieveWindowContent="false"
               android:description="@string/service_desc" />
           EOF
@@ -330,6 +373,8 @@ jobs:
           package com.example.myapplock
 
           import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
           import java.security.MessageDigest
           import java.util.UUID
 
@@ -380,6 +425,134 @@ jobs:
               fun setSelfLock(c: Context, on: Boolean) { sp(c).edit().putBoolean("selflock", on).apply() }
 
               fun hasAnyLock(c: Context): Boolean = biometric(c) || hasPin(c) || hasPattern(c)
+
+              fun hasRecovery(c: Context): Boolean = sp(c).contains("recovery")
+              fun setRecovery(c: Context, code: String) { sp(c).edit().putString("recovery", hash(c, code)).apply() }
+              fun checkRecovery(c: Context, code: String): Boolean =
+                  code.isNotEmpty() && sp(c).getString("recovery", null) == hash(c, code)
+
+              fun logEnabled(c: Context): Boolean = sp(c).getBoolean("logfail", true)
+              fun setLogEnabled(c: Context, on: Boolean) { sp(c).edit().putBoolean("logfail", on).apply() }
+
+              fun addFailedAttempt(c: Context, pkg: String, lat: Double?, lon: Double?) {
+                  if (!logEnabled(c)) return
+                  val arr = failAttemptsRaw(c)
+                  val o = JSONObject()
+                  o.put("pkg", pkg)
+                  o.put("time", System.currentTimeMillis())
+                  o.put("lat", lat ?: Double.NaN)
+                  o.put("lon", lon ?: Double.NaN)
+                  arr.put(o)
+                  while (arr.length() > 200) arr.remove(0)
+                  sp(c).edit().putString("faillog", arr.toString()).apply()
+              }
+
+              private fun failAttemptsRaw(c: Context): JSONArray {
+                  val s = sp(c).getString("faillog", null) ?: return JSONArray()
+                  return try { JSONArray(s) } catch (e: Exception) { JSONArray() }
+              }
+
+              data class FailedAttempt(val pkg: String, val time: Long, val lat: Double?, val lon: Double?)
+
+              fun failedAttempts(c: Context): List<FailedAttempt> {
+                  val arr = failAttemptsRaw(c)
+                  val list = ArrayList<FailedAttempt>()
+                  for (i in arr.length() - 1 downTo 0) {
+                      val o = arr.optJSONObject(i) ?: continue
+                      val lat = o.optDouble("lat", Double.NaN)
+                      val lon = o.optDouble("lon", Double.NaN)
+                      list.add(
+                          FailedAttempt(
+                              o.optString("pkg", ""),
+                              o.optLong("time", 0L),
+                              if (lat.isNaN()) null else lat,
+                              if (lon.isNaN()) null else lon
+                          )
+                      )
+                  }
+                  return list
+              }
+
+              fun clearFailedAttempts(c: Context) { sp(c).edit().remove("faillog").apply() }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/LocationHelper.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.location.Location
+          import android.location.LocationManager
+          import androidx.core.content.ContextCompat
+
+          object LocationHelper {
+              fun lastKnown(c: Context): Location? {
+                  val granted = ContextCompat.checkSelfPermission(c, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                      PackageManager.PERMISSION_GRANTED ||
+                      ContextCompat.checkSelfPermission(c, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                      PackageManager.PERMISSION_GRANTED
+                  if (!granted) return null
+                  return try {
+                      val lm = c.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                      var best: Location? = null
+                      for (p in lm.getProviders(true)) {
+                          val l = try { lm.getLastKnownLocation(p) } catch (e: SecurityException) { null } ?: continue
+                          val bestTime = best?.time ?: 0L
+                          if (best == null || l.time > bestTime) best = l
+                      }
+                      best
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/BioBridge.kt <<'EOF'
+          package com.example.myapplock
+
+          object BioBridge {
+              @Volatile var pending: ((Boolean) -> Unit)? = null
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/BioHelperActivity.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.os.Bundle
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
+          import androidx.biometric.BiometricPrompt
+          import androidx.core.content.ContextCompat
+
+          class BioHelperActivity : AppCompatActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val info = BiometricPrompt.PromptInfo.Builder()
+                      .setTitle("Unlock")
+                      .setNegativeButtonText("Cancel")
+                      .setAllowedAuthenticators(BIOMETRIC_WEAK)
+                      .build()
+                  val prompt = BiometricPrompt(
+                      this,
+                      ContextCompat.getMainExecutor(this),
+                      object : BiometricPrompt.AuthenticationCallback() {
+                          override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                              BioBridge.pending?.invoke(true)
+                              BioBridge.pending = null
+                              finish()
+                          }
+                          override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                              BioBridge.pending?.invoke(false)
+                              BioBridge.pending = null
+                              finish()
+                          }
+                      }
+                  )
+                  prompt.authenticate(info)
+              }
           }
           EOF
 
@@ -391,47 +564,116 @@ jobs:
           class AdminReceiver : DeviceAdminReceiver()
           EOF
 
-          cat > app/src/main/java/com/example/myapplock/AppLockService.kt <<'EOF'
+          cat > app/src/main/java/com/example/myapplock/BootReceiver.kt <<'EOF'
           package com.example.myapplock
 
-          import android.accessibilityservice.AccessibilityService
+          import android.content.BroadcastReceiver
+          import android.content.Context
           import android.content.Intent
-          import android.view.accessibility.AccessibilityEvent
+          import androidx.core.content.ContextCompat
 
-          class AppLockService : AccessibilityService() {
-              private var lastPkg = ""
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                      val svc = Intent(context, WatchdogService::class.java)
+                      try {
+                          ContextCompat.startForegroundService(context, svc)
+                      } catch (e: Exception) { }
+                  }
+              }
+          }
+          EOF
 
-              private val protectedPkgs = setOf(
-                  "com.android.settings",
-                  "com.google.android.packageinstaller",
-                  "com.android.packageinstaller"
-              )
+          cat > app/src/main/java/com/example/myapplock/WatchdogService.kt <<'EOF'
+          package com.example.myapplock
 
-              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-                  val e = event ?: return
-                  if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-                  val pkg = e.packageName?.toString() ?: return
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+          import androidx.core.app.NotificationCompat
 
-                  if (pkg == packageName || pkg.startsWith("com.android.systemui")) return
-                  if (pkg.contains("inputmethod") || pkg.contains("keyboard")) return
-                  if (pkg == lastPkg) return
-                  lastPkg = pkg
+          class WatchdogService : Service() {
+              private val handler = Handler(Looper.getMainLooper())
+              private val checkInterval = 60_000L
+              private var lastNotified = 0L
 
-                  if (pkg != Store.unlocked) {
-                      Store.unlocked = null
-                      val mustLock = Store.isLocked(this, pkg) ||
-                          (Store.protect(this) && pkg in protectedPkgs)
-                      if (mustLock) {
-                          val i = Intent(this, LockActivity::class.java)
-                          i.putExtra("pkg", pkg)
-                          i.putExtra("self", false)
-                          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                          startActivity(i)
-                      }
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startForeground(1, buildQuietNotification())
+                  handler.post(checkRunnable)
+              }
+
+              private val checkRunnable = object : Runnable {
+                  override fun run() {
+                      checkAccessibility()
+                      handler.postDelayed(this, checkInterval)
                   }
               }
 
-              override fun onInterrupt() {}
+              private fun checkAccessibility() {
+                  val s = Settings.Secure.getString(
+                      contentResolver,
+                      Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                  ) ?: ""
+                  val on = s.contains("$packageName/")
+                  val now = System.currentTimeMillis()
+                  if (!on && now - lastNotified > 10 * 60_000L) {
+                      lastNotified = now
+                      notifyUser()
+                  }
+              }
+
+              private fun channel(id: String, name: String, importance: Int): String {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(NotificationChannel(id, name, importance))
+                  }
+                  return id
+              }
+
+              private fun buildQuietNotification(): android.app.Notification {
+                  val ch = channel("loxi_watch", "Loxi protection", NotificationManager.IMPORTANCE_MIN)
+                  return NotificationCompat.Builder(this, ch)
+                      .setContentTitle("Loxi is protecting your apps")
+                      .setSmallIcon(R.drawable.ic_logo)
+                      .setOngoing(true)
+                      .setPriority(NotificationCompat.PRIORITY_MIN)
+                      .build()
+              }
+
+              private fun notifyUser() {
+                  val ch = channel("loxi_alert", "Loxi alerts", NotificationManager.IMPORTANCE_HIGH)
+                  val i = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                  i.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                  val pi = PendingIntent.getActivity(
+                      this, 0, i,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = NotificationCompat.Builder(this, ch)
+                      .setContentTitle("Loxi protection is OFF")
+                      .setContentText("Tap to turn Accessibility service back on")
+                      .setSmallIcon(R.drawable.ic_logo)
+                      .setAutoCancel(true)
+                      .setContentIntent(pi)
+                      .setPriority(NotificationCompat.PRIORITY_HIGH)
+                      .build()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.notify(2, n)
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(checkRunnable)
+                  super.onDestroy()
+              }
           }
           EOF
 
@@ -506,7 +748,7 @@ jobs:
                           if (sel.size >= 4) {
                               onDone(sel.joinToString(""))
                           } else if (sel.isNotEmpty()) {
-                              Toast.makeText(context, "Kam se kam 4 dots", Toast.LENGTH_SHORT).show()
+                              Toast.makeText(context, "Minimum 4 dots", Toast.LENGTH_SHORT).show()
                           }
                           sel.clear()
                       }
@@ -526,13 +768,354 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/example/myapplock/OverlayLock.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.PixelFormat
+          import android.view.Gravity
+          import android.view.KeyEvent
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.biometric.BiometricManager
+          import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
+
+          class OverlayLock(private val service: AppLockService) {
+              private var container: FrameLayout? = null
+              private var pkg: String = ""
+              private var box: FrameLayout? = null
+
+              val isShowing: Boolean get() = container != null
+
+              @SuppressLint("ClickableViewAccessibility")
+              fun show(pkg: String) {
+                  if (container != null) {
+                      if (this.pkg == pkg) return
+                      hide()
+                  }
+                  this.pkg = pkg
+
+                  val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+
+                  val root = FrameLayout(service)
+                  root.setBackgroundColor(Ui.BG)
+                  root.isFocusable = true
+                  root.isFocusableInTouchMode = true
+                  root.setOnKeyListener { _, keyCode, _ -> keyCode == KeyEvent.KEYCODE_BACK }
+                  container = root
+
+                  buildContent(root)
+                  try {
+                      wm.addView(root, lp)
+                      root.post { root.requestFocus() }
+                  } catch (e: Exception) {
+                      container = null
+                  }
+              }
+
+              fun hide() {
+                  val root = container ?: return
+                  try {
+                      val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                      wm.removeView(root)
+                  } catch (e: Exception) { }
+                  container = null
+              }
+
+              private fun appLabel(): String {
+                  return try {
+                      service.packageManager.getApplicationLabel(
+                          service.packageManager.getApplicationInfo(pkg, 0)
+                      ).toString()
+                  } catch (e: Exception) {
+                      pkg
+                  }
+              }
+
+              private fun bioUsable(): Boolean {
+                  if (!Store.biometric(service)) return false
+                  return BiometricManager.from(service).canAuthenticate(BIOMETRIC_WEAK) ==
+                      BiometricManager.BIOMETRIC_SUCCESS
+              }
+
+              private fun buildContent(root: FrameLayout) {
+                  val col = LinearLayout(service)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.gravity = Gravity.CENTER
+                  col.setPadding(Ui.dp(service, 24), Ui.dp(service, 24), Ui.dp(service, 24), Ui.dp(service, 24))
+
+                  val icon = ImageView(service)
+                  try {
+                      icon.setImageDrawable(service.packageManager.getApplicationIcon(pkg))
+                  } catch (e: Exception) {
+                      icon.setImageResource(R.drawable.ic_logo)
+                      icon.background = Ui.gradient(Ui.dp(service, 24).toFloat())
+                      val p = Ui.dp(service, 20)
+                      icon.setPadding(p, p, p, p)
+                  }
+                  col.addView(icon, LinearLayout.LayoutParams(Ui.dp(service, 84), Ui.dp(service, 84)))
+
+                  val title = Ui.text(service, appLabel(), 22f, Ui.TEXT, true)
+                  title.gravity = Gravity.CENTER
+                  val tlp = LinearLayout.LayoutParams(-2, -2)
+                  tlp.topMargin = Ui.dp(service, 14)
+                  col.addView(title, tlp)
+
+                  val sub = Ui.text(service, "Locked by Loxi", 13f, Ui.SUB)
+                  sub.gravity = Gravity.CENTER
+                  col.addView(sub)
+
+                  box = FrameLayout(service)
+                  val blp = LinearLayout.LayoutParams(-1, -2)
+                  blp.topMargin = Ui.dp(service, 16)
+                  blp.bottomMargin = Ui.dp(service, 12)
+                  col.addView(box, blp)
+
+                  val forgot = Ui.text(service, "Forgot lock?", 13f, Ui.ACCENT2, true)
+                  forgot.gravity = Gravity.CENTER
+                  forgot.setPadding(0, Ui.dp(service, 12), 0, 0)
+                  forgot.setOnClickListener { showRecovery() }
+                  col.addView(forgot)
+
+                  val scroll = ScrollView(service)
+                  scroll.isFillViewport = true
+                  scroll.addView(col, FrameLayout.LayoutParams(-1, -2))
+                  root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+
+                  if (bioUsable()) showBio() else showPin()
+              }
+
+              private fun showBio() {
+                  val b = box ?: return
+                  b.removeAllViews()
+                  val t = Ui.text(service, "Verifying...", 14f, Ui.SUB)
+                  t.gravity = Gravity.CENTER
+                  b.addView(t, FrameLayout.LayoutParams(-1, Ui.dp(service, 60)))
+                  service.requestBiometric { ok ->
+                      if (ok) {
+                          Store.unlocked = pkg
+                          hide()
+                      } else {
+                          showPin()
+                      }
+                  }
+              }
+
+              private fun keypad(onConfirm: (String) -> Unit): LinearLayout {
+                  val col = LinearLayout(service)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.gravity = Gravity.CENTER_HORIZONTAL
+
+                  val dots = TextView(service)
+                  dots.textSize = 26f
+                  dots.setTextColor(Ui.TEXT)
+                  dots.gravity = Gravity.CENTER
+                  dots.text = " "
+                  col.addView(dots, LinearLayout.LayoutParams(-1, Ui.dp(service, 52)))
+
+                  val sbRef = StringBuilder()
+                  val keys = arrayOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "\u232B", "0", "\u2713")
+                  for (r in 0 until 4) {
+                      val line = LinearLayout(service)
+                      line.orientation = LinearLayout.HORIZONTAL
+                      line.gravity = Gravity.CENTER
+                      for (cc in 0 until 3) {
+                          val k = keys[r * 3 + cc]
+                          val t = TextView(service)
+                          t.text = k
+                          t.textSize = 22f
+                          t.gravity = Gravity.CENTER
+                          t.setTextColor(Ui.TEXT)
+                          t.background = Ui.round(if (k == "\u2713") Ui.ACCENT else Ui.CARD, Ui.dp(service, 36).toFloat())
+                          t.setOnClickListener {
+                              if (k == "\u232B") {
+                                  if (sbRef.isNotEmpty()) sbRef.deleteCharAt(sbRef.length - 1)
+                              } else if (k == "\u2713") {
+                                  val code = sbRef.toString()
+                                  sbRef.setLength(0)
+                                  dots.text = " "
+                                  onConfirm(code)
+                                  return@setOnClickListener
+                              } else {
+                                  if (sbRef.length < 12) sbRef.append(k)
+                              }
+                              val shown = StringBuilder()
+                              for (n in 0 until sbRef.length) shown.append("\u25CF ")
+                              dots.text = if (sbRef.isEmpty()) " " else shown.toString().trim()
+                          }
+                          val lp = LinearLayout.LayoutParams(Ui.dp(service, 68), Ui.dp(service, 68))
+                          lp.setMargins(Ui.dp(service, 8), Ui.dp(service, 5), Ui.dp(service, 8), Ui.dp(service, 5))
+                          line.addView(t, lp)
+                      }
+                      col.addView(line)
+                  }
+                  return col
+              }
+
+              private fun showPin() {
+                  val b = box ?: return
+                  b.removeAllViews()
+                  val col = keypad { code ->
+                      if (code.isNotEmpty() && Store.checkPin(service, code)) {
+                          Store.unlocked = pkg
+                          hide()
+                      } else {
+                          service.onWrongAttempt(pkg)
+                          Toast.makeText(service, "Wrong PIN", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  if (Store.hasPattern(service)) {
+                      val sw = Ui.text(service, "Use pattern instead", 13f, Ui.ACCENT2, true)
+                      sw.gravity = Gravity.CENTER
+                      sw.setPadding(0, Ui.dp(service, 10), 0, 0)
+                      sw.setOnClickListener { showPattern() }
+                      col.addView(sw)
+                  }
+                  b.addView(col, FrameLayout.LayoutParams(-1, -2))
+              }
+
+              private fun showPattern() {
+                  val b = box ?: return
+                  b.removeAllViews()
+                  val pv = PatternView(service) { code ->
+                      if (Store.checkPattern(service, code)) {
+                          Store.unlocked = pkg
+                          hide()
+                      } else {
+                          service.onWrongAttempt(pkg)
+                          Toast.makeText(service, "Wrong pattern", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  val lp = FrameLayout.LayoutParams(-1, -2)
+                  lp.gravity = Gravity.CENTER
+                  b.addView(pv, lp)
+              }
+
+              private fun showRecovery() {
+                  val b = box ?: return
+                  b.removeAllViews()
+                  val label = Ui.text(service, "Enter recovery code", 13f, Ui.SUB)
+                  label.gravity = Gravity.CENTER
+                  val wrap = LinearLayout(service)
+                  wrap.orientation = LinearLayout.VERTICAL
+                  wrap.gravity = Gravity.CENTER_HORIZONTAL
+                  wrap.addView(label, LinearLayout.LayoutParams(-1, -2))
+
+                  val col = keypad { code ->
+                      if (Store.checkRecovery(service, code)) {
+                          Store.unlocked = pkg
+                          hide()
+                      } else {
+                          service.onWrongAttempt(pkg)
+                          Toast.makeText(service, "Wrong code", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  wrap.addView(col)
+
+                  val back = Ui.text(service, "Back", 13f, Ui.ACCENT2, true)
+                  back.gravity = Gravity.CENTER
+                  back.setPadding(0, Ui.dp(service, 10), 0, 0)
+                  back.setOnClickListener { if (bioUsable()) showBio() else showPin() }
+                  wrap.addView(back)
+
+                  b.addView(wrap, FrameLayout.LayoutParams(-1, -2))
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/myapplock/AppLockService.kt <<'EOF'
+          package com.example.myapplock
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.accessibility.AccessibilityEvent
+
+          class AppLockService : AccessibilityService() {
+              private var lastPkg = ""
+              private val handler = Handler(Looper.getMainLooper())
+              private var pendingRunnable: Runnable? = null
+              private val overlay by lazy { OverlayLock(this) }
+
+              private val protectedPkgs = setOf(
+                  "com.android.settings",
+                  "com.google.android.packageinstaller",
+                  "com.android.packageinstaller"
+              )
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  val e = event ?: return
+                  if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = e.packageName?.toString() ?: return
+
+                  if (pkg == packageName) return
+                  if (pkg.startsWith("com.android.systemui")) return
+                  if (pkg.contains("inputmethod") || pkg.contains("keyboard")) return
+                  if (pkg == lastPkg) return
+                  lastPkg = pkg
+
+                  pendingRunnable?.let { handler.removeCallbacks(it) }
+                  pendingRunnable = null
+
+                  if (pkg == Store.unlocked) {
+                      if (overlay.isShowing) overlay.hide()
+                      return
+                  }
+
+                  val r = Runnable { decide(pkg) }
+                  pendingRunnable = r
+                  handler.postDelayed(r, 180)
+              }
+
+              private fun decide(pkg: String) {
+                  if (pkg != lastPkg) return
+                  val mustLock = Store.isLocked(this, pkg) ||
+                      (Store.protect(this) && pkg in protectedPkgs)
+                  Store.unlocked = null
+                  if (mustLock) {
+                      overlay.show(pkg)
+                  } else if (overlay.isShowing) {
+                      overlay.hide()
+                  }
+              }
+
+              fun requestBiometric(cb: (Boolean) -> Unit) {
+                  BioBridge.pending = cb
+                  val i = Intent(this, BioHelperActivity::class.java)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                  startActivity(i)
+              }
+
+              fun onWrongAttempt(pkg: String) {
+                  val loc = LocationHelper.lastKnown(this)
+                  Store.addFailedAttempt(this, pkg, loc?.latitude, loc?.longitude)
+              }
+
+              override fun onInterrupt() {}
+          }
+          EOF
+
           cat > app/src/main/java/com/example/myapplock/LockActivity.kt <<'EOF'
           package com.example.myapplock
 
           import android.content.Intent
           import android.os.Bundle
           import android.view.Gravity
-          import android.view.View
           import android.widget.FrameLayout
           import android.widget.ImageView
           import android.widget.LinearLayout
@@ -548,7 +1131,6 @@ jobs:
 
           class LockActivity : AppCompatActivity() {
               private var pkg = ""
-              private var self = false
               private lateinit var box: FrameLayout
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -569,118 +1151,84 @@ jobs:
                       BiometricManager.BIOMETRIC_SUCCESS
               }
 
-              private fun appLabel(): String {
-                  if (self) return "Locxi"
-                  return try {
-                      packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
-                  } catch (e: Exception) {
-                      pkg
-                  }
-              }
-
               private fun setup() {
-                  pkg = intent.getStringExtra("pkg") ?: ""
-                  self = intent.getBooleanExtra("self", false)
+                  pkg = intent.getStringExtra("pkg") ?: packageName
                   window.statusBarColor = Ui.BG
                   window.navigationBarColor = Ui.BG
 
-                  val names = ArrayList<String>()
-                  val actions = ArrayList<() -> Unit>()
-                  if (bioUsable()) { names.add("Face / Finger"); actions.add { showBio() } }
-                  if (Store.hasPin(this)) { names.add("PIN"); actions.add { showPin() } }
-                  if (Store.hasPattern(this)) { names.add("Pattern"); actions.add { showPattern() } }
-                  if (names.isEmpty()) {
+                  if (!Store.hasAnyLock(this)) {
                       unlock()
                       return
                   }
 
-                  val root = LinearLayout(this)
-                  root.orientation = LinearLayout.VERTICAL
-                  root.gravity = Gravity.CENTER
-                  root.setPadding(Ui.dp(this, 24), Ui.dp(this, 24), Ui.dp(this, 24), Ui.dp(this, 24))
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.gravity = Gravity.CENTER
+                  col.setPadding(Ui.dp(this, 24), Ui.dp(this, 24), Ui.dp(this, 24), Ui.dp(this, 24))
 
                   val icon = ImageView(this)
-                  if (self) {
-                      icon.setImageResource(R.drawable.ic_logo)
-                      icon.background = Ui.gradient(Ui.dp(this, 24).toFloat())
-                      val p = Ui.dp(this, 20)
-                      icon.setPadding(p, p, p, p)
-                  } else {
-                      try {
-                          icon.setImageDrawable(packageManager.getApplicationIcon(pkg))
-                      } catch (e: Exception) {
-                          icon.setImageResource(R.drawable.ic_logo)
-                          icon.background = Ui.gradient(Ui.dp(this, 24).toFloat())
-                          val p = Ui.dp(this, 20)
-                          icon.setPadding(p, p, p, p)
-                      }
-                  }
-                  root.addView(icon, LinearLayout.LayoutParams(Ui.dp(this, 84), Ui.dp(this, 84)))
+                  icon.setImageResource(R.drawable.ic_logo)
+                  icon.background = Ui.gradient(Ui.dp(this, 24).toFloat())
+                  val p = Ui.dp(this, 20)
+                  icon.setPadding(p, p, p, p)
+                  col.addView(icon, LinearLayout.LayoutParams(Ui.dp(this, 84), Ui.dp(this, 84)))
 
-                  val title = Ui.text(this, appLabel(), 22f, Ui.TEXT, true)
+                  val title = Ui.text(this, "Loxi", 22f, Ui.TEXT, true)
                   title.gravity = Gravity.CENTER
                   val tlp = LinearLayout.LayoutParams(-2, -2)
                   tlp.topMargin = Ui.dp(this, 14)
-                  root.addView(title, tlp)
+                  col.addView(title, tlp)
 
-                  val sub = Ui.text(this, "Locked by Locxi. Verify to continue", 13f, Ui.SUB)
+                  val sub = Ui.text(this, "Verify to continue", 13f, Ui.SUB)
                   sub.gravity = Gravity.CENTER
-                  root.addView(sub)
+                  col.addView(sub)
 
                   box = FrameLayout(this)
                   val blp = LinearLayout.LayoutParams(-1, -2)
                   blp.topMargin = Ui.dp(this, 16)
                   blp.bottomMargin = Ui.dp(this, 12)
-                  root.addView(box, blp)
+                  col.addView(box, blp)
 
-                  val row = LinearLayout(this)
-                  row.orientation = LinearLayout.HORIZONTAL
-                  row.gravity = Gravity.CENTER
-                  for (idx in names.indices) {
-                      val pill = TextView(this)
-                      pill.text = names[idx]
-                      pill.textSize = 13f
-                      pill.setTextColor(Ui.TEXT)
-                      pill.gravity = Gravity.CENTER
-                      pill.background = Ui.round(Ui.CARD2, Ui.dp(this, 20).toFloat())
-                      pill.setPadding(Ui.dp(this, 16), Ui.dp(this, 9), Ui.dp(this, 16), Ui.dp(this, 9))
-                      pill.setOnClickListener { actions[idx]() }
-                      val plp = LinearLayout.LayoutParams(-2, -2)
-                      plp.setMargins(Ui.dp(this, 5), 0, Ui.dp(this, 5), 0)
-                      row.addView(pill, plp)
-                  }
-                  root.addView(row)
+                  val forgot = Ui.text(this, "Forgot lock?", 13f, Ui.ACCENT2, true)
+                  forgot.gravity = Gravity.CENTER
+                  forgot.setPadding(0, Ui.dp(this, 12), 0, 0)
+                  forgot.setOnClickListener { showRecovery() }
+                  col.addView(forgot)
 
                   val scroll = ScrollView(this)
                   scroll.setBackgroundColor(Ui.BG)
                   scroll.isFillViewport = true
-                  scroll.addView(root, FrameLayout.LayoutParams(-1, -2))
+                  scroll.addView(col, FrameLayout.LayoutParams(-1, -2))
                   setContentView(scroll)
 
-                  actions[0]()
+                  if (bioUsable()) showBio() else showPin()
               }
 
               private fun showBio() {
                   box.removeAllViews()
+                  val t = Ui.text(this, "Verifying...", 14f, Ui.SUB)
+                  t.gravity = Gravity.CENTER
+                  box.addView(t, FrameLayout.LayoutParams(-1, Ui.dp(this, 60)))
                   val info = BiometricPrompt.PromptInfo.Builder()
-                      .setTitle("Unlock karo")
+                      .setTitle("Unlock")
                       .setNegativeButtonText("Cancel")
                       .setAllowedAuthenticators(BIOMETRIC_WEAK)
                       .build()
-                  val prompt = BiometricPrompt(
+                  BiometricPrompt(
                       this,
                       ContextCompat.getMainExecutor(this),
                       object : BiometricPrompt.AuthenticationCallback() {
                           override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                               unlock()
                           }
+                          override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                              showPin()
+                          }
                       }
-                  )
-                  prompt.authenticate(info)
+                  ).authenticate(info)
               }
 
-              private fun showPin() {
-                  box.removeAllViews()
+              private fun keypad(onConfirm: (String) -> Unit): LinearLayout {
                   val col = LinearLayout(this)
                   col.orientation = LinearLayout.VERTICAL
                   col.gravity = Gravity.CENTER_HORIZONTAL
@@ -692,7 +1240,7 @@ jobs:
                   dots.text = " "
                   col.addView(dots, LinearLayout.LayoutParams(-1, Ui.dp(this, 52)))
 
-                  val sb = StringBuilder()
+                  val sbRef = StringBuilder()
                   val keys = arrayOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "\u232B", "0", "\u2713")
                   for (r in 0 until 4) {
                       val line = LinearLayout(this)
@@ -705,30 +1253,22 @@ jobs:
                           t.textSize = 22f
                           t.gravity = Gravity.CENTER
                           t.setTextColor(Ui.TEXT)
-                          val isAction = (k == "\u232B" || k == "\u2713")
-                          t.background = Ui.round(
-                              if (k == "\u2713") Ui.ACCENT else Ui.CARD,
-                              Ui.dp(this, 36).toFloat()
-                          )
-                          if (isAction) t.setTextColor(Ui.TEXT)
+                          t.background = Ui.round(if (k == "\u2713") Ui.ACCENT else Ui.CARD, Ui.dp(this, 36).toFloat())
                           t.setOnClickListener {
                               if (k == "\u232B") {
-                                  if (sb.isNotEmpty()) sb.deleteCharAt(sb.length - 1)
+                                  if (sbRef.isNotEmpty()) sbRef.deleteCharAt(sbRef.length - 1)
                               } else if (k == "\u2713") {
-                                  val code = sb.toString()
-                                  if (code.isNotEmpty() && Store.checkPin(this, code)) {
-                                      unlock()
-                                      return@setOnClickListener
-                                  } else {
-                                      sb.setLength(0)
-                                      Toast.makeText(this, "Galat PIN", Toast.LENGTH_SHORT).show()
-                                  }
+                                  val code = sbRef.toString()
+                                  sbRef.setLength(0)
+                                  dots.text = " "
+                                  onConfirm(code)
+                                  return@setOnClickListener
                               } else {
-                                  if (sb.length < 12) sb.append(k)
+                                  if (sbRef.length < 12) sbRef.append(k)
                               }
                               val shown = StringBuilder()
-                              for (n in 0 until sb.length) shown.append("\u25CF ")
-                              dots.text = if (sb.isEmpty()) " " else shown.toString().trim()
+                              for (n in 0 until sbRef.length) shown.append("\u25CF ")
+                              dots.text = if (sbRef.isEmpty()) " " else shown.toString().trim()
                           }
                           val lp = LinearLayout.LayoutParams(Ui.dp(this, 68), Ui.dp(this, 68))
                           lp.setMargins(Ui.dp(this, 8), Ui.dp(this, 5), Ui.dp(this, 8), Ui.dp(this, 5))
@@ -736,27 +1276,84 @@ jobs:
                       }
                       col.addView(line)
                   }
+                  return col
+              }
+
+              private fun showPin() {
+                  box.removeAllViews()
+                  val col = keypad { code ->
+                      if (code.isNotEmpty() && Store.checkPin(this, code)) {
+                          unlock()
+                      } else {
+                          logWrong()
+                          Toast.makeText(this, "Wrong PIN", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  if (Store.hasPattern(this)) {
+                      val sw = Ui.text(this, "Use pattern instead", 13f, Ui.ACCENT2, true)
+                      sw.gravity = Gravity.CENTER
+                      sw.setPadding(0, Ui.dp(this, 10), 0, 0)
+                      sw.setOnClickListener { showPattern() }
+                      col.addView(sw)
+                  }
                   box.addView(col, FrameLayout.LayoutParams(-1, -2))
               }
 
               private fun showPattern() {
                   box.removeAllViews()
                   val pv = PatternView(this) { code ->
-                      if (Store.checkPattern(this, code)) unlock()
-                      else Toast.makeText(this, "Galat pattern", Toast.LENGTH_SHORT).show()
+                      if (Store.checkPattern(this, code)) {
+                          unlock()
+                      } else {
+                          logWrong()
+                          Toast.makeText(this, "Wrong pattern", Toast.LENGTH_SHORT).show()
+                      }
                   }
                   val lp = FrameLayout.LayoutParams(-1, -2)
                   lp.gravity = Gravity.CENTER
                   box.addView(pv, lp)
               }
 
+              private fun showRecovery() {
+                  box.removeAllViews()
+                  val label = Ui.text(this, "Enter recovery code", 13f, Ui.SUB)
+                  label.gravity = Gravity.CENTER
+                  val wrap = LinearLayout(this)
+                  wrap.orientation = LinearLayout.VERTICAL
+                  wrap.gravity = Gravity.CENTER_HORIZONTAL
+                  wrap.addView(label, LinearLayout.LayoutParams(-1, -2))
+
+                  val col = keypad { code ->
+                      if (Store.checkRecovery(this, code)) {
+                          unlock()
+                      } else {
+                          logWrong()
+                          Toast.makeText(this, "Wrong code", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  wrap.addView(col)
+
+                  val back = Ui.text(this, "Back", 13f, Ui.ACCENT2, true)
+                  back.gravity = Gravity.CENTER
+                  back.setPadding(0, Ui.dp(this, 10), 0, 0)
+                  back.setOnClickListener { if (bioUsable()) showBio() else showPin() }
+                  wrap.addView(back)
+
+                  box.addView(wrap, FrameLayout.LayoutParams(-1, -2))
+              }
+
+              private fun logWrong() {
+                  val loc = LocationHelper.lastKnown(this)
+                  Store.addFailedAttempt(this, pkg, loc?.latitude, loc?.longitude)
+              }
+
               private fun unlock() {
-                  if (self) Store.selfOk = true else Store.unlocked = pkg
+                  Store.selfOk = true
                   finish()
               }
 
               private fun goHome() {
-                  if (self) Store.exitAt = System.currentTimeMillis()
+                  Store.exitAt = System.currentTimeMillis()
                   val i = Intent(Intent.ACTION_MAIN)
                   i.addCategory(Intent.CATEGORY_HOME)
                   i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -769,13 +1366,18 @@ jobs:
           cat > app/src/main/java/com/example/myapplock/MainActivity.kt <<'EOF'
           package com.example.myapplock
 
+          import android.Manifest
           import android.app.admin.DevicePolicyManager
           import android.content.ComponentName
           import android.content.Intent
+          import android.content.pm.PackageManager
           import android.graphics.Color
           import android.graphics.drawable.ColorDrawable
           import android.graphics.drawable.Drawable
+          import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
+          import android.os.PowerManager
           import android.provider.Settings
           import android.text.Editable
           import android.text.InputType
@@ -796,6 +1398,11 @@ jobs:
           import androidx.appcompat.app.AppCompatActivity
           import androidx.appcompat.widget.SwitchCompat
           import androidx.biometric.BiometricManager
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
 
           class MainActivity : AppCompatActivity() {
 
@@ -813,16 +1420,21 @@ jobs:
               private lateinit var chipAdmin: TextView
               private lateinit var tabApps: TextView
               private lateinit var tabSettings: TextView
+              private lateinit var tabAlerts: TextView
               private lateinit var appsPane: LinearLayout
               private lateinit var settingsPane: ScrollView
+              private lateinit var alertsPane: ScrollView
               private lateinit var search: EditText
               private lateinit var loading: TextView
               private lateinit var adapter: AppAdapter
+              private lateinit var attemptsContainer: LinearLayout
 
               private val subAccess by lazy { TextView(this) }
               private val subAdmin by lazy { TextView(this) }
               private val subPin by lazy { TextView(this) }
               private val subPattern by lazy { TextView(this) }
+              private val subRecovery by lazy { TextView(this) }
+              private val subBattery by lazy { TextView(this) }
 
               private val allApps = ArrayList<AppItem>()
               private val lockedSet = HashSet<String>()
@@ -832,6 +1444,9 @@ jobs:
                   window.statusBarColor = Ui.BG
                   window.navigationBarColor = Ui.BG
                   lockedSet.addAll(Store.lockedApps(this))
+
+                  startWatchdog()
+                  requestRuntimePermissions()
 
                   content = LinearLayout(this)
                   content.orientation = LinearLayout.VERTICAL
@@ -843,12 +1458,32 @@ jobs:
                   content.addView(buildTabs())
                   appsPane = buildAppsPane()
                   settingsPane = buildSettingsPane()
+                  alertsPane = buildAlertsPane()
                   content.addView(appsPane, LinearLayout.LayoutParams(-1, 0, 1f))
                   content.addView(settingsPane, LinearLayout.LayoutParams(-1, 0, 1f))
+                  content.addView(alertsPane, LinearLayout.LayoutParams(-1, 0, 1f))
                   setContentView(content)
 
                   showTab(0)
                   loadApps()
+              }
+
+              private fun startWatchdog() {
+                  try {
+                      ContextCompat.startForegroundService(this, Intent(this, WatchdogService::class.java))
+                  } catch (e: Exception) { }
+              }
+
+              private fun requestRuntimePermissions() {
+                  val perms = ArrayList<String>()
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  if (perms.isNotEmpty()) {
+                      ActivityCompat.requestPermissions(this, perms.toTypedArray(), 101)
+                  }
               }
 
               override fun onResume() {
@@ -862,7 +1497,6 @@ jobs:
                   if (Store.selfLock(this) && Store.hasAnyLock(this) && !Store.selfOk) {
                       content.visibility = View.INVISIBLE
                       val i = Intent(this, LockActivity::class.java)
-                      i.putExtra("self", true)
                       i.putExtra("pkg", packageName)
                       i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                       startActivity(i)
@@ -902,7 +1536,7 @@ jobs:
 
                   val col = LinearLayout(this)
                   col.orientation = LinearLayout.VERTICAL
-                  col.addView(Ui.text(this, "Locxi", 24f, Ui.TEXT, true))
+                  col.addView(Ui.text(this, "Loxi", 24f, Ui.TEXT, true))
                   col.addView(Ui.text(this, "Smart app lock", 13f, Ui.SUB))
                   val clp = LinearLayout.LayoutParams(-2, -2)
                   clp.leftMargin = Ui.dp(this, 12)
@@ -932,10 +1566,13 @@ jobs:
 
                   tabApps = tabLabel("Apps")
                   tabSettings = tabLabel("Settings")
+                  tabAlerts = tabLabel("Alerts")
                   tabApps.setOnClickListener { showTab(0) }
                   tabSettings.setOnClickListener { showTab(1) }
+                  tabAlerts.setOnClickListener { showTab(2) }
                   bar.addView(tabApps, LinearLayout.LayoutParams(0, -2, 1f))
                   bar.addView(tabSettings, LinearLayout.LayoutParams(0, -2, 1f))
+                  bar.addView(tabAlerts, LinearLayout.LayoutParams(0, -2, 1f))
 
                   val lp = LinearLayout.LayoutParams(-1, -2)
                   lp.topMargin = Ui.dp(this, 16)
@@ -947,7 +1584,7 @@ jobs:
               private fun tabLabel(s: String): TextView {
                   val t = TextView(this)
                   t.text = s
-                  t.textSize = 14f
+                  t.textSize = 13f
                   t.gravity = Gravity.CENTER
                   t.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10))
                   return t
@@ -956,17 +1593,18 @@ jobs:
               private fun showTab(i: Int) {
                   appsPane.visibility = if (i == 0) View.VISIBLE else View.GONE
                   settingsPane.visibility = if (i == 1) View.VISIBLE else View.GONE
+                  alertsPane.visibility = if (i == 2) View.VISIBLE else View.GONE
+                  if (i == 2) renderAttempts()
                   val r = Ui.dp(this, 20).toFloat()
-                  if (i == 0) {
-                      tabApps.background = Ui.gradient(r)
-                      tabApps.setTextColor(Ui.TEXT)
-                      tabSettings.setBackgroundColor(Color.TRANSPARENT)
-                      tabSettings.setTextColor(Ui.SUB)
-                  } else {
-                      tabSettings.background = Ui.gradient(r)
-                      tabSettings.setTextColor(Ui.TEXT)
-                      tabApps.setBackgroundColor(Color.TRANSPARENT)
-                      tabApps.setTextColor(Ui.SUB)
+                  val tabs = arrayOf(tabApps, tabSettings, tabAlerts)
+                  for (idx in tabs.indices) {
+                      if (idx == i) {
+                          tabs[idx].background = Ui.gradient(r)
+                          tabs[idx].setTextColor(Ui.TEXT)
+                      } else {
+                          tabs[idx].setBackgroundColor(Color.TRANSPARENT)
+                          tabs[idx].setTextColor(Ui.SUB)
+                      }
                   }
               }
 
@@ -1194,9 +1832,12 @@ jobs:
                       i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent())
                       i.putExtra(
                           DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                          "Isse app seedha uninstall nahi hoga."
+                          "This stops Loxi from being uninstalled directly."
                       )
                       startActivity(i)
+                  })
+                  addRow(c1, actionRow("Battery optimization", subBattery) {
+                      requestBatteryExemption()
                   })
                   col.addView(c1)
 
@@ -1204,13 +1845,14 @@ jobs:
                   val c2 = card()
                   addRow(c2, actionRow("PIN", subPin) { setPin() })
                   addRow(c2, actionRow("Pattern", subPattern) { setPattern() })
+                  addRow(c2, actionRow("Recovery code", subRecovery) { setRecovery() })
                   addRow(c2, switchRow(
                       "Face / Fingerprint",
                       "Use phone biometrics to unlock",
                       Store.biometric(this)
                   ) { sw, on ->
                       if (on && !bioAvailable()) {
-                          Toast.makeText(this, "Phone me face/fingerprint enroll nahi hai", Toast.LENGTH_LONG).show()
+                          Toast.makeText(this, "No face/fingerprint enrolled on this phone", Toast.LENGTH_LONG).show()
                           sw.isChecked = false
                       } else {
                           Store.setBiometric(this, on)
@@ -1221,20 +1863,20 @@ jobs:
                   col.addView(sectionTitle("PROTECTION"))
                   val c3 = card()
                   addRow(c3, switchRow(
-                      "Lock Locxi itself",
-                      "Ask unlock when Locxi is opened",
+                      "Lock Loxi itself",
+                      "Ask for unlock when Loxi is opened",
                       Store.selfLock(this)
                   ) { _, on -> Store.setSelfLock(this, on) })
                   addRow(c3, switchRow(
                       "Lock Settings and uninstaller",
-                      "Stops others from removing Locxi",
+                      "Stops others from removing Loxi",
                       Store.protect(this)
                   ) { _, on -> Store.setProtect(this, on) })
                   col.addView(c3)
 
                   val tip = Ui.text(
                       this,
-                      "Tip: PIN ya pattern zaroor yaad rakho. Bhool gaye to locked apps khol nahi paoge.",
+                      "Tip: remember your PIN or pattern, or set a recovery code. If you forget everything, use Forgot lock on the lock screen.",
                       12f,
                       Ui.SUB
                   )
@@ -1243,6 +1885,123 @@ jobs:
 
                   sc.addView(col, FrameLayout.LayoutParams(-1, -2))
                   return sc
+              }
+
+              // ---------- alerts tab ----------
+              private fun buildAlertsPane(): ScrollView {
+                  val sc = ScrollView(this)
+                  sc.isVerticalScrollBarEnabled = false
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(0, 0, 0, Ui.dp(this, 32))
+
+                  col.addView(sectionTitle("FAILED UNLOCK ATTEMPTS"))
+                  val c = card()
+                  addRow(c, switchRow(
+                      "Log failed attempts",
+                      "Record app, date, time and location for wrong PIN/pattern tries",
+                      Store.logEnabled(this)
+                  ) { _, on -> Store.setLogEnabled(this, on) })
+                  addRow(c, actionRow(
+                      "Allow location for alerts",
+                      Ui.text(this, "", 12f, Ui.SUB)
+                  ) { requestLocationPermission() })
+                  col.addView(c)
+
+                  val clear = Ui.text(this, "Clear all attempts", 13f, Ui.BAD, true)
+                  clear.gravity = Gravity.CENTER
+                  clear.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 6))
+                  clear.setOnClickListener {
+                      AlertDialog.Builder(this)
+                          .setTitle("Clear all attempts?")
+                          .setPositiveButton("Clear") { _, _ ->
+                              Store.clearFailedAttempts(this)
+                              renderAttempts()
+                          }
+                          .setNegativeButton("Cancel", null)
+                          .show()
+                  }
+                  col.addView(clear)
+
+                  attemptsContainer = LinearLayout(this)
+                  attemptsContainer.orientation = LinearLayout.VERTICAL
+                  col.addView(attemptsContainer)
+
+                  sc.addView(col, FrameLayout.LayoutParams(-1, -2))
+                  return sc
+              }
+
+              private fun renderAttempts() {
+                  attemptsContainer.removeAllViews()
+                  val list = Store.failedAttempts(this)
+                  if (list.isEmpty()) {
+                      val t = Ui.text(this, "No failed attempts recorded.", 13f, Ui.SUB)
+                      t.gravity = Gravity.CENTER
+                      t.setPadding(0, Ui.dp(this, 20), 0, 0)
+                      attemptsContainer.addView(t)
+                      return
+                  }
+                  val fmt = SimpleDateFormat("dd MMM yyyy, HH:mm:ss", Locale.getDefault())
+                  for (a in list) {
+                      val row = LinearLayout(this)
+                      row.orientation = LinearLayout.VERTICAL
+                      row.background = Ui.round(Ui.CARD, Ui.dp(this, 14).toFloat())
+                      row.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10))
+
+                      val label = if (a.pkg == packageName) {
+                          "Loxi"
+                      } else {
+                          try {
+                              packageManager.getApplicationLabel(
+                                  packageManager.getApplicationInfo(a.pkg, 0)
+                              ).toString()
+                          } catch (e: Exception) {
+                              a.pkg
+                          }
+                      }
+
+                      row.addView(Ui.text(this, label, 15f, Ui.TEXT, true))
+                      row.addView(Ui.text(this, fmt.format(Date(a.time)), 12f, Ui.SUB))
+                      val locText = if (a.lat != null && a.lon != null) {
+                          String.format(Locale.getDefault(), "Lat %.5f, Long %.5f", a.lat, a.lon)
+                      } else {
+                          "Location unavailable"
+                      }
+                      row.addView(Ui.text(this, locText, 12f, Ui.SUB))
+
+                      val lp = LinearLayout.LayoutParams(-1, -2)
+                      lp.topMargin = Ui.dp(this, 8)
+                      attemptsContainer.addView(row, lp)
+                  }
+              }
+
+              private fun requestLocationPermission() {
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) !=
+                      PackageManager.PERMISSION_GRANTED
+                  ) {
+                      ActivityCompat.requestPermissions(
+                          this,
+                          arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                          102
+                      )
+                  } else {
+                      Toast.makeText(this, "Location already allowed", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private fun requestBatteryExemption() {
+                  val pm = getSystemService(POWER_SERVICE) as PowerManager
+                  if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                      val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                      i.data = Uri.parse("package:$packageName")
+                      try {
+                          startActivity(i)
+                      } catch (e: Exception) {
+                          startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                      }
+                  } else {
+                      Toast.makeText(this, "Already exempted", Toast.LENGTH_SHORT).show()
+                  }
               }
 
               private fun adminComponent() = ComponentName(this, AdminReceiver::class.java)
@@ -1262,31 +2021,35 @@ jobs:
 
               private fun refreshStatus() {
                   val dpm = getSystemService(DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                  val pm = getSystemService(POWER_SERVICE) as PowerManager
                   val acc = accessibilityOn()
                   val adm = dpm.isAdminActive(adminComponent())
+                  val batt = pm.isIgnoringBatteryOptimizations(packageName)
                   setChip(chipService, "Service", acc)
                   setChip(chipAdmin, "Protection", adm)
                   subAccess.text = if (acc) "Enabled" else "Tap to enable"
                   subAdmin.text = if (adm) "Enabled" else "Tap to enable"
+                  subBattery.text = if (batt) "Already exempted" else "Tap to stop it turning off"
                   subPin.text = if (Store.hasPin(this)) "Set. Tap to change" else "Not set"
                   subPattern.text = if (Store.hasPattern(this)) "Set. Tap to change" else "Not set"
+                  subRecovery.text = if (Store.hasRecovery(this)) "Set. Tap to change" else "Not set"
               }
 
               private fun setPin() {
                   val et = EditText(this)
                   et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                  et.hint = "Kam se kam 4 digit"
+                  et.hint = "Minimum 4 digits"
                   AlertDialog.Builder(this)
-                      .setTitle("PIN set karo")
+                      .setTitle("Set PIN")
                       .setView(et)
                       .setPositiveButton("Save") { _, _ ->
                           val p = et.text.toString()
                           if (p.length >= 4) {
                               Store.setPin(this, p)
-                              Toast.makeText(this, "PIN save ho gaya", Toast.LENGTH_SHORT).show()
+                              Toast.makeText(this, "PIN saved", Toast.LENGTH_SHORT).show()
                               refreshStatus()
                           } else {
-                              Toast.makeText(this, "Kam se kam 4 digit", Toast.LENGTH_SHORT).show()
+                              Toast.makeText(this, "Minimum 4 digits", Toast.LENGTH_SHORT).show()
                           }
                       }
                       .setNegativeButton("Cancel", null)
@@ -1297,13 +2060,35 @@ jobs:
                   val holder = arrayOfNulls<AlertDialog>(1)
                   val pv = PatternView(this) { code ->
                       Store.setPattern(this, code)
-                      Toast.makeText(this, "Pattern save ho gaya", Toast.LENGTH_SHORT).show()
+                      Toast.makeText(this, "Pattern saved", Toast.LENGTH_SHORT).show()
                       refreshStatus()
                       holder[0]?.dismiss()
                   }
                   holder[0] = AlertDialog.Builder(this)
-                      .setTitle("Pattern draw karo (min 4 dots)")
+                      .setTitle("Draw a pattern (minimum 4 dots)")
                       .setView(pv)
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun setRecovery() {
+                  val et = EditText(this)
+                  et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                  et.hint = "Minimum 6 digits, different from your PIN"
+                  AlertDialog.Builder(this)
+                      .setTitle("Set recovery code")
+                      .setMessage("Use this if you ever forget your PIN or pattern.")
+                      .setView(et)
+                      .setPositiveButton("Save") { _, _ ->
+                          val p = et.text.toString()
+                          if (p.length >= 6) {
+                              Store.setRecovery(this, p)
+                              Toast.makeText(this, "Recovery code saved", Toast.LENGTH_SHORT).show()
+                              refreshStatus()
+                          } else {
+                              Toast.makeText(this, "Minimum 6 digits", Toast.LENGTH_SHORT).show()
+                          }
+                      }
                       .setNegativeButton("Cancel", null)
                       .show()
               }
@@ -1316,5 +2101,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Locxi-debug-apk
+          name: Loxi-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
